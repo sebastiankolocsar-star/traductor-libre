@@ -234,6 +234,9 @@ const store = {
 const settings = Object.assign({speak:true, live:true, rate:1, size:1.45, wake:true, theme:'auto', flip:true, matchVoice:true, voiceA:'auto', voiceB:'auto', ears:false, earA:'L', endPause:800, stt:true, sttModel:'base'}, store.get('settings', {}));
 const saveSettings = () => store.set('settings', settings);
 if ((settings.sv || 0) < 3){ settings.endPause = 800; settings.sv = 3; saveSettings(); }
+// En iPhone/iPad cada página tiene poca memoria: el reconocimiento «Preciso» puede cerrar la página.
+const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+if ((settings.sv || 0) < 4){ if (IS_IOS) settings.sttModel = 'tiny'; settings.sv = 4; saveSettings(); }
 
 const $ = (s, r=document) => r.querySelector(s);
 const ICON = {
@@ -1008,8 +1011,10 @@ function setConv(on){
   $('#btnConv').classList.toggle('on', on);
   if (on){
     conv.f0 = { A:null, B:null }; ensureAudio(); requestWake();
+    if (sttWanted()) primeListenAudio(); // el audio se crea ahora, durante el toque (si no, el móvil lo bloquea)
     if (sttWanted() && sttCached()){
-      startListen().then(() => toast('🧠 Manos libres: os escucho a los dos. Hablad cuando queráis, cada uno en su idioma.'), () => { if (conv.on){ markTurn('A'); toggleRec('A', true); } });
+      for (const id of ['A','B']) setStatus(id, '🧠 Preparando la escucha…');
+      startListen().then(() => toast('🧠 Manos libres: os escucho a los dos. Hablad cuando queráis, cada uno en su idioma.'), e => sttFallback(e));
       return;
     }
     markTurn('A'); toggleRec('A', true);
@@ -1059,14 +1064,14 @@ const sttCalls = new Map(), sttProg = new Map();
 function sttWorker(){
   if (sttW) return sttW;
   sttW = new Worker('stt-worker.js', { type:'module' });
-  sttW.postMessage({ type:'config', cfg:{ ...(STT_CFG || {}), model: sttModelId() } });
+  sttW.postMessage({ type:'config', cfg:{ ...(STT_CFG || {}), model: sttModelId(), lowMemory: IS_IOS } });
   sttW.onmessage = e => {
     const m = e.data;
     if (m.type === 'progress'){ sttProg.set(m.file, [m.loaded || 0, m.total || 0]); showSttProgress(); return; }
     const c = sttCalls.get(m.id); if (!c) return; sttCalls.delete(m.id);
     m.type === 'error' ? c.rej(new Error(m.message)) : c.res(m);
   };
-  sttW.onerror = () => { for (const c of sttCalls.values()) c.rej(new Error('stt')); sttCalls.clear(); sttW = null; sttReady = null; };
+  sttW.onerror = ev => { ev.preventDefault?.(); const err = new Error('no arrancó el motor de voz' + (ev.message ? ': ' + ev.message : '')); for (const c of sttCalls.values()) c.rej(err); sttCalls.clear(); sttW = null; sttReady = null; };
   return sttW;
 }
 function sttCall(msg, transfer = []){ const id = ++sttSeq; return new Promise((res, rej) => { sttCalls.set(id, { res, rej }); sttWorker().postMessage({ ...msg, id }, transfer); }); }
@@ -1074,12 +1079,26 @@ function showSttProgress(){
   let l = 0, t = 0; for (const [a, b] of sttProg.values()){ l += a; t += b; }
   if (!t || sttState !== 'loading') return;
   const pct = Math.min(99, Math.round(l / t * 100));
+  if (pct >= 97 && !store.get('sttLoading', null)) store.set('sttLoading', settings.sttModel);
   if (!listen.on) for (const id of ['A','B']) if (!rec || recId !== id) setStatus(id, `🧠 Preparando el reconocimiento avanzado… ${pct}%`);
 }
+// Si la página se cerró mientras se cargaba el modelo (falta de memoria), al volver a abrirla lo sabemos:
+// primero pasamos al modelo Rápido; si también se cierra, desactivamos el reconocimiento avanzado.
+const sttCrashed = store.get('sttLoading', null);
+if (sttCrashed){
+  store.set('sttLoading', null); store.set('sttOK_' + sttCrashed, false);
+  if (sttCrashed === 'base'){ settings.sttModel = 'tiny'; }
+  else { settings.stt = false; }
+  saveSettings();
+  setTimeout(() => toast(settings.stt
+    ? 'El reconocimiento Preciso no cabe en la memoria de este móvil: he cambiado al modo Rápido.'
+    : 'El reconocimiento avanzado no cabe en la memoria de este móvil: lo he desactivado y uso el dictado normal.'), 800);
+}
 function sttEnsure(){
-  return sttReady ??= (sttState = 'loading', sttCall({ type:'load' }).then(r => {
-    sttState = 'ready'; store.set('sttOK_' + settings.sttModel, true); return r;
-  }, e => { sttState = 'failed'; sttReady = null; throw e; }));
+  // la marca se pone al empezar a cargar en memoria (no durante la descarga, que el usuario puede interrumpir)
+  return sttReady ??= (sttState = 'loading', sttCached() && store.set('sttLoading', settings.sttModel), sttCall({ type:'load' }).then(r => {
+    store.set('sttLoading', null); sttState = 'ready'; store.set('sttOK_' + settings.sttModel, true); return r;
+  }, e => { store.set('sttLoading', null); sttState = 'failed'; sttReady = null; throw e; }));
 }
 function sttDownloadThenSwitch(){
   if (navigator.connection?.saveData){ toast('Modo ahorro de datos: el reconocimiento avanzado no se descarga. Actívalo con wifi.'); return; }
@@ -1089,33 +1108,53 @@ function sttDownloadThenSwitch(){
     if (!conv.on || listen.on) return;
     if (rec){ const r = rec; r._noFollow = true; try{ r.abort ? r.abort() : r.stop(); }catch{} }
     clearTimeout(conv.timer);
-    startListen().then(() => toast('🧠 Listo: ya sé quién habla por su idioma. Hablad cuando queráis.'), () => {});
+    startListen().then(() => toast('🧠 Listo: ya sé quién habla por su idioma. Hablad cuando queráis.'), e => sttFallback(e));
   }, () => { for (const id of ['A','B']) setStatus(id, ''); toast('No se pudo preparar el reconocimiento avanzado en este móvil. Sigo con el dictado normal.'); });
 }
 const WHISPER_CODE = { 'zh-CN':'zh', 'zh-TW':'zh' };
 const wcode = code => WHISPER_CODE[code] || code.split('-')[0];
 
-const listen = { on:false, stream:null, ctx:null, node:null, ring:[], seg:null, floor:0.003, run:0, quietUntil:0, buf:new Float32Array(1024), carry:new Float32Array(0), pos:0, acc:[] };
+// Si la escucha avanzada falla: avisamos con el motivo y seguimos con el dictado normal.
+function sttFallback(e){
+  console.warn('stt', e);
+  stopListen();
+  for (const id of ['A','B']) setStatus(id, '');
+  const why = String(e?.message || e || 'error').slice(0, 90);
+  toast('No se pudo usar el reconocimiento avanzado (' + why + '). Sigo con el dictado normal, por turnos.');
+  if (conv.on && !rec){ markTurn('A'); toggleRec('A', true); }
+}
+function primeListenAudio(){
+  try{
+    if (!listen.ctx || listen.ctx.state === 'closed') listen.ctx = new (window.AudioContext || window.webkitAudioContext)();
+    listen.ctx.resume?.().catch(() => {});
+  }catch{}
+}
+const listen = { on:false, errors:0, stream:null, ctx:null, node:null, ring:[], seg:null, floor:0.003, run:0, quietUntil:0, buf:new Float32Array(1024), carry:new Float32Array(0), pos:0, acc:[] };
+const withTimeout = (p, ms, msg) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(msg)), ms))]);
 async function startListen(){
   if (listen.on) return;
-  await sttEnsure();
-  const stream = await navigator.mediaDevices.getUserMedia({ audio:{ echoCancellation:true, noiseSuppression:true, autoGainControl:true, channelCount:1 } });
-  const ctx = new (window.AudioContext || window.webkitAudioContext)();
-  if (ctx.state === 'suspended') await ctx.resume();
+  await withTimeout(sttEnsure(), 120000, 'el modelo tarda demasiado en cargar');
+  if (!conv.on) return;
+  let stream;
+  try{ stream = await navigator.mediaDevices.getUserMedia({ audio:{ echoCancellation:true, noiseSuppression:true, autoGainControl:true } }); }
+  catch(e){ throw new Error(e.name === 'NotAllowedError' ? 'permiso de micrófono denegado' : e.name === 'NotReadableError' ? 'el micrófono está ocupado por otra app' : 'micrófono: ' + (e.message || e.name)); }
+  let ctx = listen.ctx && listen.ctx.state !== 'closed' ? listen.ctx : new (window.AudioContext || window.webkitAudioContext)();
+  if (ctx.state === 'suspended') await withTimeout(ctx.resume(), 2000, 'el móvil bloqueó el audio; vuelve a tocar el botón de conversación').catch(e => { stream.getTracks().forEach(t => t.stop()); throw e; });
+  if (!ctx.audioWorklet){ stream.getTracks().forEach(t => t.stop()); throw new Error('este navegador no permite procesar el audio'); }
   const code = 'class C extends AudioWorkletProcessor{process(i){const c=i[0]&&i[0][0];if(c)this.port.postMessage(c.slice(0));return true}}registerProcessor("cap",C)';
   await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type:'application/javascript' })));
   const src = ctx.createMediaStreamSource(stream), node = new AudioWorkletNode(ctx, 'cap'), mute = ctx.createGain();
   mute.gain.value = 0; src.connect(node); node.connect(mute); mute.connect(ctx.destination);
-  Object.assign(listen, { on:true, stream, ctx, node, ring:[], seg:null, run:0, pos:0, acc:[], carry:new Float32Array(0), ratio: ctx.sampleRate / 16000 });
+  Object.assign(listen, { on:true, errors:0, stream, ctx, node, ring:[], seg:null, run:0, pos:0, acc:[], carry:new Float32Array(0), ratio: ctx.sampleRate / 16000 });
   node.port.onmessage = e => onMic(e.data);
   for (const id of ['A','B']){ sides[id].el.classList.add('turn'); sides[id].mic.classList.add('rec'); setStatus(id, ''); }
   if (!conv.on){ stopListen(); }
 }
 function stopListen(){
-  if (!listen.on) return;
+  if (!listen.on){ if (listen.ctx && !conv.on){ listen.ctx.close().catch(() => {}); listen.ctx = null; } return; }
   listen.on = false; listen.seg = null;
   try{ listen.node.port.onmessage = null; listen.node.disconnect(); }catch{}
-  listen.stream?.getTracks().forEach(t => t.stop()); listen.ctx?.close().catch(() => {});
+  listen.stream?.getTracks().forEach(t => t.stop()); listen.ctx?.close().catch(() => {}); listen.ctx = null;
   for (const id of ['A','B']){ sides[id].mic.classList.remove('rec'); setStatus(id, ''); }
 }
 // Pasa el audio del micrófono a 16 kHz (lo que usa Whisper) en trozos de 20 ms.
@@ -1165,7 +1204,8 @@ function onFrame(f){
     listen.seg = null; listen.ring = [];
     if (seg.voiced < 12) return; // menos de 0,25 s de voz: ruido
     const p = seg.spec && seg.frames.length - seg.specLen < 40 ? seg.spec : sttTranscribe(seg);
-    commitChain = commitChain.then(() => p).then(r => { if (r) dispatchHeard(r); }).catch(e => console.warn('stt', e.message));
+    commitChain = commitChain.then(() => p).then(r => { listen.errors = 0; if (r) dispatchHeard(r); })
+      .catch(e => { if (++listen.errors >= 2 && listen.on) sttFallback(e); else console.warn('stt', e.message); });
   }
 }
 let commitChain = Promise.resolve();
@@ -1412,7 +1452,7 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 
 // ================= Aviso =================
 const toastEl = $('#toast'); let toastT;
-function toast(msg){ toastEl.textContent = msg; toastEl.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => toastEl.classList.remove('on'), 3000); }
+function toast(msg){ toastEl.textContent = msg; toastEl.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => toastEl.classList.remove('on'), Math.max(3000, msg.length * 55)); }
 
 // ================= Inicio =================
 applySettings(); refreshSide('A'); refreshSide('B'); refreshVoiceBtn('A'); refreshVoiceBtn('B'); $('#optEars').setAttribute('aria-checked', settings.ears); preloadEarVoices();

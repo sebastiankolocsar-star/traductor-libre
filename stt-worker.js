@@ -6,6 +6,7 @@
 let CFG = {
   lib: 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js',
   model: 'onnx-community/whisper-base',
+  lowMemory: false, // iPhone/iPad: sin tarjeta gráfica y modelo cuantizado (gasta mucha menos memoria)
   host: null, // solo para pruebas
   wasm: null  // solo para pruebas
 };
@@ -22,10 +23,11 @@ function load(){
     T.env.allowLocalModels = false;
     if (CFG.host){ T.env.remoteHost = CFG.host; T.env.remotePathTemplate = '{model}/'; }
     if (CFG.wasm) T.env.backends.onnx.wasm.wasmPaths = CFG.wasm;
+    if (CFG.lowMemory) T.env.backends.onnx.wasm.numThreads = 1;
     const progress = p => { if (p.status === 'progress') postMessage({ type:'progress', file:p.file, loaded:p.loaded, total:p.total }); };
     processor = await T.AutoProcessor.from_pretrained(CFG.model, { progress_callback: progress });
     const tryLoad = (dev, dtype) => T.WhisperForConditionalGeneration.from_pretrained(CFG.model, { device:dev, dtype, progress_callback:progress });
-    if (await hasWebGPU()){
+    if (!CFG.lowMemory && await hasWebGPU()){
       try{ model = await tryLoad('webgpu', { encoder_model:'fp32', decoder_model_merged:'q4' }); device = 'webgpu'; }catch(e){ model = null; }
     }
     if (!model){ model = await tryLoad('wasm', { encoder_model:'q8', decoder_model_merged:'q8' }); device = 'wasm'; }
