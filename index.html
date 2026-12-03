@@ -168,6 +168,7 @@
 <div class="sheet" id="setSheet"><div class="card" role="dialog" aria-label="Ajustes">
   <h2>Ajustes <button class="textbtn" data-close>Listo</button></h2>
   <div class="opt"><div>Leer traducción en voz alta<small>Habla automáticamente cada traducción</small></div><button class="switch" id="optSpeak" role="switch"></button></div>
+  <div class="opt"><div>Saber quién habla por el idioma 🧠<small>Manos libres sin turnos: escucha a los dos a la vez y no pierde palabras. Para móviles recientes; descarga unos 80–150 MB una vez (mejor con wifi)</small></div><button class="switch" id="optStt" role="switch"></button></div>
   <div class="opt"><div>Traducción en vivo<small>Traduce mientras hablas, sin esperar al final</small></div><button class="switch" id="optLive" role="switch"></button></div>
   <div class="opt"><div>Imitar la voz de quien habla<small>Detecta si es voz masculina, femenina o infantil y responde con un tono parecido</small></div><button class="switch" id="optMatch" role="switch"></button></div>
   <div class="opt"><div>Auriculares compartidos 🎧<small>Cada persona lleva un auricular y oye solo la traducción en su idioma</small></div><button class="switch" id="optEars" role="switch"></button></div>
@@ -229,7 +230,7 @@ const store = {
   get(k, d){ try{ const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); }catch{ return d; } },
   set(k, v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch{} }
 };
-const settings = Object.assign({speak:true, live:true, rate:1, size:1.45, wake:true, theme:'auto', flip:true, matchVoice:true, voiceA:'auto', voiceB:'auto', ears:false, earA:'L', endPause:800}, store.get('settings', {}));
+const settings = Object.assign({speak:true, live:true, rate:1, size:1.45, wake:true, theme:'auto', flip:true, matchVoice:true, voiceA:'auto', voiceB:'auto', ears:false, earA:'L', endPause:800, stt:true}, store.get('settings', {}));
 const saveSettings = () => store.set('settings', settings);
 if ((settings.sv || 0) < 3){ settings.endPause = 800; settings.sv = 3; saveSettings(); }
 
@@ -998,8 +999,16 @@ function markTurn(id){ for (const k of ['A','B']) sides[k].el.classList.toggle('
 function setConv(on){
   conv.on = on; clearTimeout(conv.timer); conv.errors = 0;
   $('#btnConv').classList.toggle('on', on);
-  if (on){ conv.f0 = { A:null, B:null }; ensureAudio(); requestWake(); markTurn('A'); toggleRec('A', true); }
-  else { markTurn(null); if (rec){ const r = rec; r._noFollow = true; try{ r.abort ? r.abort() : r.stop(); }catch{} } }
+  if (on){
+    conv.f0 = { A:null, B:null }; ensureAudio(); requestWake();
+    if (sttWanted() && sttCached()){
+      startListen().then(() => toast('🧠 Manos libres: os escucho a los dos. Hablad cuando queráis, cada uno en su idioma.'), () => { if (conv.on){ markTurn('A'); toggleRec('A', true); } });
+      return;
+    }
+    markTurn('A'); toggleRec('A', true);
+    if (sttWanted()) sttDownloadThenSwitch(); // mientras se descarga, funciona con el dictado normal
+  }
+  else { markTurn(null); stopListen(); if (rec){ const r = rec; r._noFollow = true; try{ r.abort ? r.abort() : r.stop(); }catch{} } }
 }
 function convListen(id, delay = 200){
   if (!conv.on) return;
@@ -1013,9 +1022,167 @@ function convListen(id, delay = 200){
 $('#btnConv').onclick = () => {
   if (!SR){ toast('Tu navegador no admite dictado por voz. Usa Chrome o Safari.'); return; }
   setConv(!conv.on);
-  toast(conv.on ? 'Manos libres: hablad con naturalidad. En las primeras frases aprendo vuestras voces y luego sé quién habla. Si me equivoco, toca tu lado.' : 'Conversación manos libres desactivada');
+  if (!conv.on) toast('Conversación manos libres desactivada');
+  else if (!(sttWanted() && sttCached())) toast('Manos libres: hablad con naturalidad. En las primeras frases aprendo vuestras voces y luego sé quién habla. Si me equivoco, toca tu lado.');
 };
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && conv.on) setConv(false); });
+
+// Las traducciones hacia un mismo auricular/persona se dicen en orden, sin pisarse.
+const handleChains = { A: Promise.resolve(), B: Promise.resolve() };
+let speakingNow = 0;
+function queueHandle(fromId, text){
+  const to = other(fromId);
+  const p = handleChains[to].then(async () => { speakingNow++; try{ await handle(fromId, text, true); } finally{ speakingNow--; listen.quietUntil = performance.now() + 250; } });
+  handleChains[to] = p.catch(() => {});
+  return p;
+}
+
+// ================= Escucha continua por idioma (Whisper en el móvil) =================
+// Escucha a los dos a la vez. Cuando alguien termina una frase, Whisper dice qué idioma era
+// (= quién habla) y qué ha dicho. Sin turnos, sin reiniciar el micrófono y sin perder palabras.
+const STT_CFG = window.__STT_CFG || null;
+const sttSupported = typeof AudioWorkletNode !== 'undefined' && typeof Worker !== 'undefined' && !!navigator.mediaDevices?.getUserMedia;
+const sttWanted = () => settings.stt && sttSupported;
+const sttCached = () => store.get('sttOK', false) && sttState !== 'failed';
+let sttW = null, sttSeq = 0, sttReady = null, sttState = 'idle', sttSlowWarned = false;
+const sttCalls = new Map(), sttProg = new Map();
+function sttWorker(){
+  if (sttW) return sttW;
+  sttW = new Worker('stt-worker.js', { type:'module' });
+  if (STT_CFG) sttW.postMessage({ type:'config', cfg:STT_CFG });
+  sttW.onmessage = e => {
+    const m = e.data;
+    if (m.type === 'progress'){ sttProg.set(m.file, [m.loaded || 0, m.total || 0]); showSttProgress(); return; }
+    const c = sttCalls.get(m.id); if (!c) return; sttCalls.delete(m.id);
+    m.type === 'error' ? c.rej(new Error(m.message)) : c.res(m);
+  };
+  sttW.onerror = () => { for (const c of sttCalls.values()) c.rej(new Error('stt')); sttCalls.clear(); sttW = null; sttReady = null; };
+  return sttW;
+}
+function sttCall(msg, transfer = []){ const id = ++sttSeq; return new Promise((res, rej) => { sttCalls.set(id, { res, rej }); sttWorker().postMessage({ ...msg, id }, transfer); }); }
+function showSttProgress(){
+  let l = 0, t = 0; for (const [a, b] of sttProg.values()){ l += a; t += b; }
+  if (!t || sttState !== 'loading') return;
+  const pct = Math.min(99, Math.round(l / t * 100));
+  if (!listen.on) for (const id of ['A','B']) if (!rec || recId !== id) setStatus(id, `🧠 Preparando el reconocimiento avanzado… ${pct}%`);
+}
+function sttEnsure(){
+  return sttReady ??= (sttState = 'loading', sttCall({ type:'load' }).then(r => {
+    sttState = 'ready'; store.set('sttOK', true); return r;
+  }, e => { sttState = 'failed'; sttReady = null; throw e; }));
+}
+function sttDownloadThenSwitch(){
+  if (navigator.connection?.saveData){ toast('Modo ahorro de datos: el reconocimiento avanzado no se descarga. Actívalo con wifi.'); return; }
+  toast('Descargando el reconocimiento avanzado (una sola vez, unos 100 MB). Mientras tanto, hablad por turnos.');
+  sttEnsure().then(() => {
+    for (const id of ['A','B']) if (!rec || recId !== id) setStatus(id, '');
+    if (!conv.on || listen.on) return;
+    if (rec){ const r = rec; r._noFollow = true; try{ r.abort ? r.abort() : r.stop(); }catch{} }
+    clearTimeout(conv.timer);
+    startListen().then(() => toast('🧠 Listo: ya sé quién habla por su idioma. Hablad cuando queráis.'), () => {});
+  }, () => { for (const id of ['A','B']) setStatus(id, ''); toast('No se pudo preparar el reconocimiento avanzado en este móvil. Sigo con el dictado normal.'); });
+}
+const WHISPER_CODE = { 'zh-CN':'zh', 'zh-TW':'zh' };
+const wcode = code => WHISPER_CODE[code] || code.split('-')[0];
+
+const listen = { on:false, stream:null, ctx:null, node:null, ring:[], seg:null, floor:0.003, run:0, quietUntil:0, buf:new Float32Array(1024), carry:new Float32Array(0), pos:0, acc:[] };
+async function startListen(){
+  if (listen.on) return;
+  await sttEnsure();
+  const stream = await navigator.mediaDevices.getUserMedia({ audio:{ echoCancellation:true, noiseSuppression:true, autoGainControl:true, channelCount:1 } });
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  if (ctx.state === 'suspended') await ctx.resume();
+  const code = 'class C extends AudioWorkletProcessor{process(i){const c=i[0]&&i[0][0];if(c)this.port.postMessage(c.slice(0));return true}}registerProcessor("cap",C)';
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type:'application/javascript' })));
+  const src = ctx.createMediaStreamSource(stream), node = new AudioWorkletNode(ctx, 'cap'), mute = ctx.createGain();
+  mute.gain.value = 0; src.connect(node); node.connect(mute); mute.connect(ctx.destination);
+  Object.assign(listen, { on:true, stream, ctx, node, ring:[], seg:null, run:0, pos:0, acc:[], carry:new Float32Array(0), ratio: ctx.sampleRate / 16000 });
+  node.port.onmessage = e => onMic(e.data);
+  for (const id of ['A','B']){ sides[id].el.classList.add('turn'); sides[id].mic.classList.add('rec'); setStatus(id, ''); }
+  if (!conv.on){ stopListen(); }
+}
+function stopListen(){
+  if (!listen.on) return;
+  listen.on = false; listen.seg = null;
+  try{ listen.node.port.onmessage = null; listen.node.disconnect(); }catch{}
+  listen.stream?.getTracks().forEach(t => t.stop()); listen.ctx?.close().catch(() => {});
+  for (const id of ['A','B']){ sides[id].mic.classList.remove('rec'); setStatus(id, ''); }
+}
+// Pasa el audio del micrófono a 16 kHz (lo que usa Whisper) en trozos de 20 ms.
+function onMic(input){
+  const r = listen.ratio, acc = listen.acc, carry = listen.carry;
+  const chunk = carry.length ? new Float32Array(carry.length + input.length) : input;
+  if (carry.length){ chunk.set(carry); chunk.set(input, carry.length); }
+  let pos = listen.pos;
+  while (pos + r <= chunk.length){
+    let sum = 0, n = 0; for (let k = Math.floor(pos), end = Math.floor(pos + r); k < end; k++){ sum += chunk[k]; n++; }
+    acc.push(n ? sum / n : chunk[Math.floor(pos)]); pos += r;
+  }
+  const keep = Math.floor(pos);
+  listen.carry = chunk.slice(keep); listen.pos = pos - keep;
+  while (acc.length >= 320) onFrame(Float32Array.from(acc.splice(0, 320)));
+}
+function onFrame(f){
+  const now = performance.now();
+  // Con el altavoz, no escuchamos mientras suena la traducción (con auriculares sí).
+  if (!settings.ears && (speakingNow > 0 || now < listen.quietUntil)){ listen.seg = null; listen.ring = []; listen.run = 0; return; }
+  let e = 0; for (const v of f) e += v * v; const rms = Math.sqrt(e / f.length);
+  const voiced = rms > Math.max(0.008, listen.floor * 3.5);
+  if (!voiced) listen.floor = Math.max(0.0008, listen.floor * 0.97 + rms * 0.03);
+  // tono (para la voz de respuesta y para desempatar)
+  const b = listen.buf; b.copyWithin(0, 320); b.set(f, 1024 - 320);
+  const seg = listen.seg;
+  if (!seg){
+    listen.ring.push(f); if (listen.ring.length > 25) listen.ring.shift(); // 0,5 s antes de empezar a hablar
+    listen.run = voiced ? listen.run + 1 : 0;
+    if (listen.run >= 3) listen.seg = { frames:[...listen.ring], voiced:3, pitches:[], last:now, start:now, spec:null, specLen:0, wait:settings.endPause };
+    return;
+  }
+  seg.frames.push(f);
+  if (voiced){
+    seg.voiced++; seg.last = now;
+    if (seg.spec && seg.frames.length > seg.specLen){ seg.spec = null; seg.wait = settings.endPause; }
+    if (seg.voiced % 2 === 0){ const p = detectPitch(b, 16000); if (p) seg.pitches.push(p); }
+  }
+  const silence = now - seg.last, dur = seg.frames.length * 20;
+  if (silence >= 330 && !seg.spec && seg.voiced >= 12){
+    seg.specLen = seg.frames.length;
+    seg.spec = sttTranscribe(seg);
+    const mine = seg.spec;
+    mine.then(r => { if (seg.spec === mine && r) { seg.wait = pauseFor(sides[r.id].sel.value, r.text); speculate(r.id, r.text); } }).catch(() => {});
+  }
+  if (silence >= seg.wait || dur > 25000){
+    listen.seg = null; listen.ring = [];
+    if (seg.voiced < 12) return; // menos de 0,25 s de voz: ruido
+    const p = seg.spec && seg.frames.length - seg.specLen < 40 ? seg.spec : sttTranscribe(seg);
+    commitChain = commitChain.then(() => p).then(r => { if (r) dispatchHeard(r); }).catch(e => console.warn('stt', e.message));
+  }
+}
+let commitChain = Promise.resolve();
+// Frases que Whisper se inventa con ruido o silencio
+const HALLUCINATION = /amara\.org|subt[ií]tulos|suscr[ií]bete|gracias por ver|thanks? for watching|subscribe|like and subscribe|merci d'avoir regardé|untertitel|sottotitoli|obrigad[oa] por assistir|продолжение следует|字幕/i;
+async function sttTranscribe(seg){
+  const audio = new Float32Array(seg.frames.length * 320);
+  seg.frames.forEach((f, i) => audio.set(f, i * 320));
+  const la = wcode(sides.A.sel.value), lb = wcode(sides.B.sel.value);
+  const r = await sttCall({ type:'transcribe', audio, langs: la === lb ? [la, la === 'en' ? 'es' : 'en'] : [la, lb] }, [audio.buffer]);
+  if (r.ms > 4000 && !sttSlowWarned){ sttSlowWarned = true; toast('Este móvil va lento con el reconocimiento avanzado. Si tarda mucho, desactívalo en Ajustes.'); }
+  let text = (r.text || '').replace(/\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|♪/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!text || HALLUCINATION.test(text)) return null;
+  const f0 = seg.pitches.length >= 5 ? median(seg.pitches) : null;
+  let id = la === lb ? 'A' : (r.lang === la ? 'A' : 'B');
+  // mismo idioma en los dos lados, o duda: decide el tono de voz
+  if (f0 && (la === lb || r.conf < 0.75)) id = whoSpeaks(f0, id);
+  return { id, text, f0, lang:r.lang, conf:r.conf, ms:r.ms };
+}
+function dispatchHeard({ id, text, f0 }){
+  if (!conv.on || isNoise(text)) return;
+  if (f0){
+    learnVoice(id, f0);
+    sides[id].profile = { type: classifyF0(f0), f0: Math.round(f0) }; store.set('profile'+id, sides[id].profile); refreshVoiceBtn(id);
+  }
+  queueHandle(id, text);
+}
 
 // Palabras con las que nadie termina una frase (y, que, de, el, because, the…). Si la última palabra
 // es una de estas o una muletilla (eh, em…), la persona está pensando: esperamos más antes de traducir.
@@ -1042,6 +1209,7 @@ function pauseFor(code, text){
 function toggleRec(id, auto = false){
   warmUp(); requestWake();
   if (!SR){ toast('Tu navegador no admite dictado por voz. Usa Chrome, Edge o Safari, o escribe el texto.'); sides[id].input.focus(); return; }
+  if (!auto && conv.on && listen.on){ toast('Ya os escucho a los dos: hablad cuando queráis.'); return; }
   if (!auto && conv.on){ // en conversación, tocar un micrófono da el turno a ese lado
     clearTimeout(conv.timer);
     if (rec){ if (recId === id) return; const r = rec; r._noFollow = true; r.onend?.(); try{ r.abort ? r.abort() : r.stop(); }catch{} }
@@ -1049,7 +1217,7 @@ function toggleRec(id, auto = false){
   }
   if (rec && rec._committed){ try{ rec.abort ? rec.abort() : rec.stop(); }catch{} rec = null; recId = null; }
   if (rec){ const was = recId; rec.stop(); if (was === id) return; }
-  window.speechSynthesis?.cancel();
+  if (!(conv.on && settings.ears)) window.speechSynthesis?.cancel();
   const s = sides[id];
   const r = rec = new SR(); recId = id;
   r.lang = L[s.sel.value].bcp; r.interimResults = true; r.continuous = false; r.maxAlternatives = 1;
@@ -1122,10 +1290,11 @@ function toggleRec(id, auto = false){
     }
     if (text.trim()){
       conv.errors = 0;
-      const done = resP.then(() => handle(id, text, true));
+      const done = resP.then(() => queueHandle(id, text));
       // Siguiente: lo normal es que conteste la otra persona; si vuelve a hablar la misma, el tono lo detecta.
       // Mientras aún no conocemos las dos voces, alternamos para aprenderlas.
-      if (follow) done.finally(() => convListen(other(id)));
+      // Con auriculares la traducción no sale por el altavoz: seguimos escuchando mientras suena.
+      if (follow){ if (settings.ears) resP.then(() => convListen(other(id), 120)); else done.finally(() => convListen(other(id))); }
     } else {
       sides[other(id)].live?.remove(); sides[other(id)].live = null;
       if (follow) convListen(other(id), 300); // silencio: el turno pasa al otro lado
@@ -1192,7 +1361,7 @@ $('#optKeySave').onclick = () => {
   store.set('anthropicKey', v); refreshKeyUI(); toast('Intérprete con IA activado');
 };
 refreshKeyUI();
-bindSwitch('#optSpeak', 'speak'); bindSwitch('#optMatch', 'matchVoice', () => { refreshVoiceBtn('A'); refreshVoiceBtn('B'); }); bindSwitch('#optLive', 'live'); bindSwitch('#optWake', 'wake', () => settings.wake ? requestWake() : releaseWake());
+bindSwitch('#optSpeak', 'speak'); bindSwitch('#optMatch', 'matchVoice', () => { refreshVoiceBtn('A'); refreshVoiceBtn('B'); }); bindSwitch('#optLive', 'live'); bindSwitch('#optStt', 'stt', () => { if (conv.on){ setConv(false); setConv(true); } }); bindSwitch('#optWake', 'wake', () => settings.wake ? requestWake() : releaseWake());
 $('#optPause').value = settings.endPause; $('#optPause').oninput = e => { settings.endPause = +e.target.value; saveSettings(); };
 $('#optRate').value = settings.rate; $('#optRate').oninput = e => { settings.rate = +e.target.value; saveSettings(); };
 $('#optSize').value = settings.size; $('#optSize').oninput = e => { settings.size = +e.target.value; saveSettings(); applySettings(); };
