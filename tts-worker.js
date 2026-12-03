@@ -107,7 +107,11 @@ onmessage = e => {
   if (m.type === 'config'){ BASE = { ...BASE, ...m.base }; return; }
   chain = chain.then(async () => {
     try{
-      if (m.type === 'preload'){ await Promise.all([getConfig(m.key), getSession(m.key, m.id)]); postMessage({ type:'done', id:m.id }); }
+      if (m.type === 'preload'){
+        await Promise.all([getConfig(m.key), getSession(m.key, m.id)]);
+        await synth({ key:m.key, text:'ok' }, m.id); // calienta el motor para que la primera frase real sea rápida
+        postMessage({ type:'done', id:m.id });
+      }
       else if (m.type === 'synth'){
         const r = await synth(m, m.id);
         const audio = new Float32Array(r.audio);

@@ -3,6 +3,7 @@
 Traductor de voz gratuito para conversar cara a cara en 36 idiomas. Sin registro, sin anuncios, sin pagos.
 
 ## Cómo funciona
+- **Conversación manos libres** (botón de los dos bocadillos): se activa una vez y la app escucha sola. Cuando una persona termina de hablar, traduce, lo dice y pasa el turno a la otra; el lado que escucha se ilumina. Si nadie habla, alterna el turno, y tocando tu micrófono tomas el turno cuando quieras. La pausa que da por terminada una frase (0,7 s por defecto) se ajusta en Ajustes.
 - **Cara a cara**: pon el móvil en la mesa. Tú hablas abajo y la otra persona lee arriba (el panel de arriba está girado hacia ella). Cada uno tiene su micrófono.
 - **Dictado y voz**: usa el reconocimiento y la síntesis de voz que ya trae el navegador (Chrome, Edge, Safari).
 - **Traducción rápida**:
