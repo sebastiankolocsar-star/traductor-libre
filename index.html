@@ -169,6 +169,7 @@
   <h2>Ajustes <button class="textbtn" data-close>Listo</button></h2>
   <div class="opt"><div>Leer traducción en voz alta<small>Habla automáticamente cada traducción</small></div><button class="switch" id="optSpeak" role="switch"></button></div>
   <div class="opt"><div>Saber quién habla por el idioma 🧠<small>Manos libres sin turnos: escucha a los dos a la vez y no pierde palabras. Para móviles recientes; descarga unos 80–150 MB una vez (mejor con wifi)</small></div><button class="switch" id="optStt" role="switch"></button></div>
+  <div class="opt"><div>Reconocimiento<small>Rápido: 2–3 veces más veloz y descarga de ~40 MB, algo menos exacto. Preciso: mejor con ruido y acentos</small></div><div class="seg" id="optSttModel"><button data-v="tiny">Rápido</button><button data-v="base">Preciso</button></div></div>
   <div class="opt"><div>Traducción en vivo<small>Traduce mientras hablas, sin esperar al final</small></div><button class="switch" id="optLive" role="switch"></button></div>
   <div class="opt"><div>Imitar la voz de quien habla<small>Detecta si es voz masculina, femenina o infantil y responde con un tono parecido</small></div><button class="switch" id="optMatch" role="switch"></button></div>
   <div class="opt"><div>Auriculares compartidos 🎧<small>Cada persona lleva un auricular y oye solo la traducción en su idioma</small></div><button class="switch" id="optEars" role="switch"></button></div>
@@ -230,7 +231,7 @@ const store = {
   get(k, d){ try{ const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); }catch{ return d; } },
   set(k, v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch{} }
 };
-const settings = Object.assign({speak:true, live:true, rate:1, size:1.45, wake:true, theme:'auto', flip:true, matchVoice:true, voiceA:'auto', voiceB:'auto', ears:false, earA:'L', endPause:800, stt:true}, store.get('settings', {}));
+const settings = Object.assign({speak:true, live:true, rate:1, size:1.45, wake:true, theme:'auto', flip:true, matchVoice:true, voiceA:'auto', voiceB:'auto', ears:false, earA:'L', endPause:800, stt:true, sttModel:'base'}, store.get('settings', {}));
 const saveSettings = () => store.set('settings', settings);
 if ((settings.sv || 0) < 3){ settings.endPause = 800; settings.sv = 3; saveSettings(); }
 
@@ -318,7 +319,8 @@ function bubble(id, cls, text){
   return m;
 }
 function setBubble(m, text){ m.querySelector('.txt').textContent = text; m.parentElement && (m.parentElement.scrollTop = m.parentElement.scrollHeight); }
-function finishIn(m, tr, orig, lang, ms, engine, prof){
+const fmtMs = ms => ms < 1000 ? ms + ' ms' : (ms/1000).toFixed(1) + ' s';
+function finishIn(m, tr, orig, lang, ms, engine, prof, timing){
   m.classList.remove('live'); setBubble(m, tr);
   const src = document.createElement('span'); src.className = 'src'; src.textContent = orig; m.append(src);
   const tools = document.createElement('div'); tools.className = 'tools';
@@ -329,6 +331,11 @@ function finishIn(m, tr, orig, lang, ms, engine, prof){
   meta.textContent = (engine === 'ai' ? '✨ ' : engine === 'device' ? '⚡ ' : '') + (ms < 1000 ? ms + ' ms' : (ms/1000).toFixed(1) + ' s');
   if (prof && settings.matchVoice) meta.textContent = VOICE_TYPES[prof.type].icon + ' ' + meta.textContent;
   meta.title = engine === 'ai' ? 'Interpretado con IA (contexto y tono)' : engine === 'device' ? 'Traducido en el dispositivo' : engine === 'cache' ? 'Desde la memoria' : 'Traducido en línea';
+  // Con el reconocimiento avanzado: 🧠 tiempo de reconocer · traducción · total desde que dejó de hablar
+  if (timing?.sttMs != null){
+    meta.textContent += ` · 🧠 ${fmtMs(timing.sttMs)} · total ${fmtMs(Math.round(performance.now() - timing.end))}`;
+    meta.title += '. 🧠 = tiempo de reconocer la voz; total = desde que dejó de hablar hasta tener la traducción';
+  }
   tools.append(p, c, meta); m.append(tools);
   const f = m.parentElement; if (f) f.scrollTop = f.scrollHeight;
 }
@@ -893,7 +900,7 @@ function setKeyState(msg){ const el = $('#optKeyState'); if (el) el.textContent 
 
 // ================= Flujo de conversación =================
 let reqSeq = 0;
-async function handle(fromId, text, userGesture=false){
+async function handle(fromId, text, userGesture=false, timing=null){
   text = (text || '').trim(); if (!text) return;
   const toId = other(fromId), from = sides[fromId].sel.value, to = sides[toId].sel.value;
   const seq = ++reqSeq;
@@ -925,7 +932,7 @@ async function handle(fromId, text, userGesture=false){
     if (!r){ if (session){ session = null; spoken = 0; } r = await translate(text, from, to, { allowDownload: userGesture }); }
     const prof = voiceProfile(fromId);
     rememberTurn(fromId, from, text, prof?.type);
-    finishIn(m, r.text, text, to, Math.round(performance.now() - t0), r.engine, prof);
+    finishIn(m, r.text, text, to, Math.round(performance.now() - t0), r.engine, prof, timing);
     if (settings.speak){
       if (!session){ session = speechSession(toId, to, prof); spoken = 0; }
       session.push(r.text.slice(spoken)); speechDone = session.done();
@@ -1030,9 +1037,9 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 // Las traducciones hacia un mismo auricular/persona se dicen en orden, sin pisarse.
 const handleChains = { A: Promise.resolve(), B: Promise.resolve() };
 let speakingNow = 0;
-function queueHandle(fromId, text){
+function queueHandle(fromId, text, timing){
   const to = other(fromId);
-  const p = handleChains[to].then(async () => { speakingNow++; try{ await handle(fromId, text, true); } finally{ speakingNow--; listen.quietUntil = performance.now() + 250; } });
+  const p = handleChains[to].then(async () => { speakingNow++; try{ await handle(fromId, text, true, timing); } finally{ speakingNow--; listen.quietUntil = performance.now() + 250; } });
   handleChains[to] = p.catch(() => {});
   return p;
 }
@@ -1043,13 +1050,16 @@ function queueHandle(fromId, text){
 const STT_CFG = window.__STT_CFG || null;
 const sttSupported = typeof AudioWorkletNode !== 'undefined' && typeof Worker !== 'undefined' && !!navigator.mediaDevices?.getUserMedia;
 const sttWanted = () => settings.stt && sttSupported;
-const sttCached = () => store.get('sttOK', false) && sttState !== 'failed';
+const sttModelId = () => settings.sttModel === 'tiny' ? 'onnx-community/whisper-tiny' : 'onnx-community/whisper-base';
+const sttCached = () => store.get('sttOK_' + settings.sttModel, false) && sttState !== 'failed';
+if (store.get('sttOK', false)) store.set('sttOK_base', true); // quien ya tenía descargado el modelo preciso
+function sttReset(){ stopListen(); try{ sttW?.terminate(); }catch{} sttW = null; sttReady = null; sttState = 'idle'; sttProg.clear(); sttSlowWarned = false; }
 let sttW = null, sttSeq = 0, sttReady = null, sttState = 'idle', sttSlowWarned = false;
 const sttCalls = new Map(), sttProg = new Map();
 function sttWorker(){
   if (sttW) return sttW;
   sttW = new Worker('stt-worker.js', { type:'module' });
-  if (STT_CFG) sttW.postMessage({ type:'config', cfg:STT_CFG });
+  sttW.postMessage({ type:'config', cfg:{ ...(STT_CFG || {}), model: sttModelId() } });
   sttW.onmessage = e => {
     const m = e.data;
     if (m.type === 'progress'){ sttProg.set(m.file, [m.loaded || 0, m.total || 0]); showSttProgress(); return; }
@@ -1068,12 +1078,12 @@ function showSttProgress(){
 }
 function sttEnsure(){
   return sttReady ??= (sttState = 'loading', sttCall({ type:'load' }).then(r => {
-    sttState = 'ready'; store.set('sttOK', true); return r;
+    sttState = 'ready'; store.set('sttOK_' + settings.sttModel, true); return r;
   }, e => { sttState = 'failed'; sttReady = null; throw e; }));
 }
 function sttDownloadThenSwitch(){
   if (navigator.connection?.saveData){ toast('Modo ahorro de datos: el reconocimiento avanzado no se descarga. Actívalo con wifi.'); return; }
-  toast('Descargando el reconocimiento avanzado (una sola vez, unos 100 MB). Mientras tanto, hablad por turnos.');
+  toast(`Descargando el reconocimiento avanzado (una sola vez, unos ${settings.sttModel === 'tiny' ? 40 : 100} MB). Mientras tanto, hablad por turnos.`);
   sttEnsure().then(() => {
     for (const id of ['A','B']) if (!rec || recId !== id) setStatus(id, '');
     if (!conv.on || listen.on) return;
@@ -1145,7 +1155,7 @@ function onFrame(f){
     if (seg.voiced % 2 === 0){ const p = detectPitch(b, 16000); if (p) seg.pitches.push(p); }
   }
   const silence = now - seg.last, dur = seg.frames.length * 20;
-  if (silence >= 330 && !seg.spec && seg.voiced >= 12){
+  if (silence >= 250 && !seg.spec && seg.voiced >= 12){
     seg.specLen = seg.frames.length;
     seg.spec = sttTranscribe(seg);
     const mine = seg.spec;
@@ -1160,7 +1170,7 @@ function onFrame(f){
 }
 let commitChain = Promise.resolve();
 // Frases que Whisper se inventa con ruido o silencio
-const HALLUCINATION = /amara\.org|subt[ií]tulos|suscr[ií]bete|gracias por ver|thanks? for watching|subscribe|like and subscribe|merci d'avoir regardé|untertitel|sottotitoli|obrigad[oa] por assistir|продолжение следует|字幕/i;
+const HALLUCINATION = /amara\.org|subt[ií]tulos|suscr[ií]bete|gracias por ver|thanks? for watching|thank you for watching|thanks for listening|subscribe|like and subscribe|merci d'avoir regardé|untertitel|sottotitoli|obrigad[oa] por assistir|продолжение следует|字幕/i;
 async function sttTranscribe(seg){
   const audio = new Float32Array(seg.frames.length * 320);
   seg.frames.forEach((f, i) => audio.set(f, i * 320));
@@ -1173,15 +1183,15 @@ async function sttTranscribe(seg){
   let id = la === lb ? 'A' : (r.lang === la ? 'A' : 'B');
   // mismo idioma en los dos lados, o duda: decide el tono de voz
   if (f0 && (la === lb || r.conf < 0.75)) id = whoSpeaks(f0, id);
-  return { id, text, f0, lang:r.lang, conf:r.conf, ms:r.ms };
+  return { id, text, f0, lang:r.lang, conf:r.conf, ms:r.ms, end: seg.last };
 }
-function dispatchHeard({ id, text, f0 }){
+function dispatchHeard({ id, text, f0, ms, end }){
   if (!conv.on || isNoise(text)) return;
   if (f0){
     learnVoice(id, f0);
     sides[id].profile = { type: classifyF0(f0), f0: Math.round(f0) }; store.set('profile'+id, sides[id].profile); refreshVoiceBtn(id);
   }
-  queueHandle(id, text);
+  queueHandle(id, text, { sttMs: ms, end });
 }
 
 // Palabras con las que nadie termina una frase (y, que, de, el, because, the…). Si la última palabra
@@ -1366,6 +1376,11 @@ $('#optPause').value = settings.endPause; $('#optPause').oninput = e => { settin
 $('#optRate').value = settings.rate; $('#optRate').oninput = e => { settings.rate = +e.target.value; saveSettings(); };
 $('#optSize').value = settings.size; $('#optSize').oninput = e => { settings.size = +e.target.value; saveSettings(); applySettings(); };
 $('#optTheme').querySelectorAll('button').forEach(b => b.onclick = () => { settings.theme = b.dataset.v; saveSettings(); applySettings(); });
+$('#optSttModel').querySelectorAll('button').forEach(b => b.onclick = () => {
+  if (settings.sttModel === b.dataset.v) return;
+  settings.sttModel = b.dataset.v; saveSettings(); applySettings(); sttReset();
+  if (conv.on){ setConv(false); setConv(true); }
+});
 
 function applySettings(){
   const dark = settings.theme === 'dark' || (settings.theme === 'auto' && !matchMedia('(prefers-color-scheme: light)').matches);
@@ -1375,6 +1390,7 @@ function applySettings(){
   document.body.classList.toggle('flat', !settings.flip);
   $('#btnFlip').classList.toggle('on', settings.flip);
   $('#optTheme').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.v === settings.theme));
+  $('#optSttModel').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.v === settings.sttModel));
   document.body.classList.toggle('ears', settings.ears);
   $('#btnEars').classList.toggle('on', settings.ears);
   $('#optEar').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.v === settings.earA));
