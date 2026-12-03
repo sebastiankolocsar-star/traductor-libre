@@ -1,0 +1,20 @@
+{
+  "name": "traductor-libre-servidor",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "check": "tsc --noEmit",
+    "build:web-sdk": "esbuild web-sdk-entry.mjs --bundle --format=esm --platform=browser --minify --legal-comments=eof --outfile=../lib/anthropic-sdk.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.16.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261201.1",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2",
+    "wrangler": "^4.170.0"
+  }
+}

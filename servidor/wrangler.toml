@@ -1,0 +1,11 @@
+name = "traductor-libre"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+# Pon aquí la dirección de tu web (por ejemplo https://TU-USUARIO.github.io)
+ALLOWED_ORIGINS = "https://TU-USUARIO.github.io"
+MODEL = "claude-opus-5-5"
+EFFORT = "low"
+MAX_PER_MINUTE = "30"
