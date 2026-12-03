@@ -173,7 +173,7 @@
   <div class="opt"><div>Auriculares compartidos 🎧<small>Cada persona lleva un auricular y oye solo la traducción en su idioma</small></div><button class="switch" id="optEars" role="switch"></button></div>
   <div class="opt"><div>Tu auricular<small>La otra persona lleva el otro</small></div><div class="seg" id="optEar"><button data-v="L">Izquierdo</button><button data-v="R">Derecho</button></div></div>
   <div class="opt" style="display:block"><div>Probar auriculares<small>Suena un pitido y la palabra en cada lado</small></div><div class="testears"><button data-ear="L">◀ Izquierdo</button><button data-ear="R">Derecho ▶</button></div></div>
-  <div class="opt"><div>Pausa para terminar la frase<small>Menos = más rápido; más = deja pensar sin cortar</small></div><input type="range" id="optPause" min="300" max="1500" step="50"></div>
+  <div class="opt"><div>Pausa para terminar la frase<small>Si te corta a mitad de frase, súbelo. Si dejas una frase a medias («y…», «porque…») ya espera más solo</small></div><input type="range" id="optPause" min="300" max="1500" step="50"></div>
   <div class="opt"><div>Velocidad de la voz</div><input type="range" id="optRate" min="0.6" max="1.5" step="0.1"></div>
   <div class="opt"><div>Tamaño del texto</div><input type="range" id="optSize" min="1.1" max="2.2" step="0.1"></div>
   <div class="opt"><div>Pantalla siempre encendida<small>Útil durante una conversación</small></div><button class="switch" id="optWake" role="switch"></button></div>
@@ -229,9 +229,9 @@ const store = {
   get(k, d){ try{ const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); }catch{ return d; } },
   set(k, v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch{} }
 };
-const settings = Object.assign({speak:true, live:true, rate:1, size:1.45, wake:true, theme:'auto', flip:true, matchVoice:true, voiceA:'auto', voiceB:'auto', ears:false, earA:'L', endPause:500}, store.get('settings', {}));
+const settings = Object.assign({speak:true, live:true, rate:1, size:1.45, wake:true, theme:'auto', flip:true, matchVoice:true, voiceA:'auto', voiceB:'auto', ears:false, earA:'L', endPause:800}, store.get('settings', {}));
 const saveSettings = () => store.set('settings', settings);
-if ((settings.sv || 0) < 2){ settings.endPause = 500; settings.sv = 2; saveSettings(); }
+if ((settings.sv || 0) < 3){ settings.endPause = 800; settings.sv = 3; saveSettings(); }
 
 const $ = (s, r=document) => r.querySelector(s);
 const ICON = {
@@ -481,6 +481,7 @@ async function startVoiceAnalysis(){
     const f = detectPitch(buf, sr); if (f) pitches.push(f);
   }, 40);
   return {
+    pitches, // en vivo: para saber quién habla mientras habla
     stop(){
       clearInterval(timer); stream.getTracks().forEach(t => t.stop()); ctx.close().catch(()=>{});
       if (pitches.length < 6) return null; // muy poco audio con voz
@@ -963,12 +964,41 @@ let rec = null, recId = null;
 // ---- Modo conversación (manos libres) ----
 // Escucha sin parar: cuando una persona termina, traduce, lo dice y pasa el turno a la otra.
 // Mientras suena la traducción no escucha (para no traducirse a sí mismo). Si nadie habla, alterna el turno.
-const conv = { on:false, turn:'A', errors:0, timer:null };
+const conv = { on:false, turn:'A', errors:0, timer:null, f0:{ A:null, B:null } };
+// ---- Quién habla (por el tono de voz) ----
+// Aprendemos el tono medio de cada persona en sus primeras frases. Si las voces se distinguen
+// (hombre/mujer, adulto/niño…), al empezar a hablar comprobamos quién es y, si no es el lado que
+// escuchaba, cambiamos de idioma al momento. Así da igual quién hable ni cuántas frases seguidas.
+const median = a => { const b = [...a].sort((x, y) => x - y); return b[Math.floor(b.length / 2)]; };
+function voicesDistinct(){ const { A, B } = conv.f0; return !!(A && B) && Math.abs(Math.log(A / B)) > 0.17; }
+function whoSpeaks(f0, listening){
+  if (!voicesDistinct()) return listening;
+  const dA = Math.abs(Math.log(f0 / conv.f0.A)), dB = Math.abs(Math.log(f0 / conv.f0.B));
+  const margin = Math.abs(Math.log(conv.f0.A / conv.f0.B)) * 0.25;
+  const best = dA < dB ? 'A' : 'B';
+  return best !== listening && Math.abs(dA - dB) > margin ? best : listening;
+}
+function learnVoice(id, f0){
+  const old = conv.f0[id];
+  conv.f0[id] = old ? old * 0.75 + f0 * 0.25 : f0;
+}
+// Risas, toses y ruidos: el dictado los convierte en «jajaja», «hihihi» o «hola hola hola». No se traducen.
+const LAUGH_RE = /^a?([jhk])([aeiou])(?:[jhk]\2)+[jh]?$|^(?:lol|xd+|mm+|hm+|ahh+|ohh+|uhh+|ehh+)$/i, LAUGH_SYL = /^[jhk][aeiou]$/i;
+const REPEATABLE = new Set('no sí si yes yeah ok okay vale oui non nein ja já sim não não nee wait espera para stop bye adiós chao ciao gracias thanks venga vamos go come ya'.split(' '));
+function isNoise(text){
+  const w = text.toLowerCase().replace(/[.,;:!?¿¡…"'«»]/g, ' ').trim().split(/\s+/).filter(Boolean);
+  if (!w.length) return true;
+  if (w.every(x => LAUGH_RE.test(x))) return true;            // jajaja, hihihi, mmm
+  if (w.length >= 2 && w.every(x => LAUGH_SYL.test(x))) return true; // ja ja, ji ji ji
+  // «hola hola hola»: la misma palabra repetida (salvo las que sí se repiten al hablar: «no no no», «sí sí sí»…)
+  if (w.length >= 3 && new Set(w).size === 1 && !REPEATABLE.has(w[0])) return true;
+  return false;
+}
 function markTurn(id){ for (const k of ['A','B']) sides[k].el.classList.toggle('turn', k === id); }
 function setConv(on){
   conv.on = on; clearTimeout(conv.timer); conv.errors = 0;
   $('#btnConv').classList.toggle('on', on);
-  if (on){ ensureAudio(); requestWake(); markTurn('A'); toggleRec('A', true); }
+  if (on){ conv.f0 = { A:null, B:null }; ensureAudio(); requestWake(); markTurn('A'); toggleRec('A', true); }
   else { markTurn(null); if (rec){ const r = rec; r._noFollow = true; try{ r.abort ? r.abort() : r.stop(); }catch{} } }
 }
 function convListen(id, delay = 200){
@@ -983,10 +1013,32 @@ function convListen(id, delay = 200){
 $('#btnConv').onclick = () => {
   if (!SR){ toast('Tu navegador no admite dictado por voz. Usa Chrome o Safari.'); return; }
   setConv(!conv.on);
-  toast(conv.on ? 'Conversación manos libres: hablad por turnos. El lado iluminado es el que escucha; toca tu micrófono para tomar el turno.' : 'Conversación manos libres desactivada');
+  toast(conv.on ? 'Manos libres: hablad con naturalidad. En las primeras frases aprendo vuestras voces y luego sé quién habla. Si me equivoco, toca tu lado.' : 'Conversación manos libres desactivada');
 };
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && conv.on) setConv(false); });
 
+// Palabras con las que nadie termina una frase (y, que, de, el, because, the…). Si la última palabra
+// es una de estas o una muletilla (eh, em…), la persona está pensando: esperamos más antes de traducir.
+const DANGLING = {
+  es:'y e o u ni que de del a al en con por para sin sobre entre hasta desde el la los las un una unos unas mi mis tu tus su sus mas pero porque pues como cuando donde si aunque entonces o sea es decir muy más menos eh em este esto bueno pues mm ehm',
+  en:'and or but so because the a an of to in on at for with from by about as than that which who whose my your his her our their its if when while then um uh er erm like is are was were be have has very really',
+  fr:'et ou mais donc car parce que qui de du des le la les un une au aux à en dans sur pour par avec sans mon ma mes ton ta tes son sa ses notre votre leur si quand comme euh ben très',
+  pt:'e ou mas porque que de do da dos das o a os as um uma em no na nos nas com por para sem meu minha seu sua se quando como então né tipo é muito',
+  it:'e o ma perché che di del della dei il lo la i gli le un una in nel nella con per su da a al mio mia tuo tua suo sua se quando come allora cioè ehm molto',
+  de:'und oder aber denn weil dass der die das den dem des ein eine einen einem zu in im an am auf mit von für bei aus nach über mein meine dein sein ihr wenn als ob ähm äh also sehr',
+  ca:'i o però perquè que de del el la els les un una en amb per per a sense meu meva seu seva si quan com doncs eh molt',
+  nl:'en of maar want omdat dat de het een van in op met voor naar bij mijn jouw zijn haar als wanneer dus eh uhm heel'
+};
+const danglingSets = {};
+function pauseFor(code, text){
+  const base = settings.endPause, lang = code.split('-')[0];
+  const words = text.toLowerCase().replace(/[.,;:!?¿¡…"'«»]/g, ' ').trim().split(/\s+/);
+  const last = words[words.length - 1] || '';
+  if (!danglingSets[lang] && DANGLING[lang]) danglingSets[lang] = new Set(DANGLING[lang].split(' '));
+  if (danglingSets[lang]?.has(last)) return Math.min(2200, base + 1000); // frase a medias: dejamos pensar
+  if (/[.!?。！？]$/.test(text.trim())) return Math.max(300, base - 250);   // el dictado ya puso punto final
+  return base;
+}
 function toggleRec(id, auto = false){
   warmUp(); requestWake();
   if (!SR){ toast('Tu navegador no admite dictado por voz. Usa Chrome, Edge o Safari, o escribe el texto.'); sides[id].input.focus(); return; }
@@ -1005,6 +1057,14 @@ function toggleRec(id, auto = false){
   const analysisP = startVoiceAnalysis().then(a => (analysis = a));
   s.mic.classList.add('rec'); navigator.vibrate?.(15);
   setStatus(id, ui(s.sel.value).listen, true);
+  // En manos libres: en cuanto hay ~0,3 s de voz, mira si es la otra persona y cambia de idioma.
+  let whoTimer = null;
+  if (auto && conv.on && voicesDistinct()) whoTimer = setInterval(() => {
+    const p = analysis?.pitches; if (!p || p.length < 5 || r._committed){ return; }
+    clearInterval(whoTimer);
+    const who = whoSpeaks(median(p.slice(0, 12)), id);
+    if (who !== id){ r._switched = true; r._noFollow = true; finish(''); try{ r.abort ? r.abort() : r.stop(); }catch{}; if (rec === r){ rec = null; recId = null; } convListen(who, 0); }
+  }, 60);
   r.onresult = e => {
     let interim = ''; finalText = '';
     for (const res of e.results){ if (res.isFinal) finalText += res[0].transcript; else interim += res[0].transcript; }
@@ -1015,8 +1075,9 @@ function toggleRec(id, auto = false){
     // traducción y voz; al acabar la pausa (0,5 s por defecto) damos la frase por terminada con el texto que ya tenemos.
     if (full !== lastFull){
       lastFull = full; clearTimeout(quietTimer); clearTimeout(specTimer);
-      specTimer = setTimeout(() => speculate(id, full), Math.min(300, settings.endPause - 100));
-      quietTimer = setTimeout(() => { if (!r._committed){ earlyStop = true; finish(lastFull); try{ r.stop(); }catch{} } }, settings.endPause);
+      const wait = pauseFor(s.sel.value, full);
+      specTimer = setTimeout(() => speculate(id, full), Math.min(350, wait - 100));
+      quietTimer = setTimeout(() => { if (!r._committed){ earlyStop = true; finish(lastFull); try{ r.stop(); }catch{} } }, wait);
     }
   };
   r.onerror = e => {
@@ -1036,20 +1097,34 @@ function toggleRec(id, auto = false){
   // Cierra el turno una sola vez: o al acabar la pausa (rápido) o cuando el navegador termina.
   function finish(text){
     if (r._committed) return; r._committed = true;
-    clearTimeout(quietTimer); clearTimeout(specTimer);
+    clearTimeout(quietTimer); clearTimeout(specTimer); clearInterval(whoTimer);
     s.mic.classList.remove('rec'); clearTimeout(liveTimer); liveSeq++;
     setStatus(id, '');
     if (outB) outB.remove();
     // Algunos móviles no permiten usar el micrófono para dos cosas a la vez: si falla, desactivamos el análisis.
     if (gotAudioError && analysis){ analysisBroken = true; store.set('analysisBroken', true); toast('Tu móvil no permite detectar la voz mientras dicta. Elige el tipo de voz con el botón junto al idioma.'); }
-    analysisP.then(() => {
-      const res = analysis?.stop();
-      if (res && !gotAudioError){ s.profile = res; store.set('profile'+id, res); refreshVoiceBtn(id); }
+    if (r._switched){ analysisP.then(() => analysis?.stop()); return; } // era la otra persona: no aprender esta voz aquí
+    const noise = text.trim() && isNoise(text);
+    let res = null;
+    const resP = analysisP.then(() => {
+      res = analysis?.stop();
+      if (res && !gotAudioError && !noise){
+        if (conv.on) learnVoice(id, res.f0);
+        s.profile = res; store.set('profile'+id, res); refreshVoiceBtn(id);
+      }
     });
     const follow = conv.on && !r._noFollow;
+    if (noise){ // risa o ruido: no se traduce; seguimos escuchando al mismo lado
+      sides[other(id)].live?.remove(); sides[other(id)].live = null;
+      if (/[jh][aeiou]/i.test(text)) toast('😄');
+      if (follow) convListen(id, 150);
+      return;
+    }
     if (text.trim()){
       conv.errors = 0;
-      const done = analysisP.then(() => handle(id, text, true));
+      const done = resP.then(() => handle(id, text, true));
+      // Siguiente: lo normal es que conteste la otra persona; si vuelve a hablar la misma, el tono lo detecta.
+      // Mientras aún no conocemos las dos voces, alternamos para aprenderlas.
       if (follow) done.finally(() => convListen(other(id)));
     } else {
       sides[other(id)].live?.remove(); sides[other(id)].live = null;
